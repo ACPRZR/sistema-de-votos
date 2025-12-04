@@ -1,0 +1,186 @@
+Aquí tienes el **Documento de Especificación Técnica (TDD)** completo e integrado. Está formateado en Markdown, listo para ser copiado a **Antigravity** (o cualquier repositorio/IDE) como `TECHNICAL_SPEC.md` o `ARCHITECTURE.md`.
+
+Este documento unifica la visión arquitectónica, la estructura de datos, la lógica de negocio compleja electoral y los protocolos de seguridad/contingencia.
+
+-----
+
+# Technical Specification: Sistema de Votación Electoral Concurrente (SVEC-2026)
+
+**Versión:** 1.0.0
+**Estado:** Approved Architecture
+**Fecha:** Diciembre 2025
+**Scope:** Votación de Alta Concurrencia (2,000 usuarios / 200 candidatos)
+
+-----
+
+## 1\. Resumen Ejecutivo
+
+El objetivo es proveer una plataforma de votación digital segura, auditable y resiliente para la elección de cargos ejecutivos eclesiásticos. El sistema debe soportar **2,000 votantes simultáneos** (High Concurrency) en ventanas de tiempo críticas (\<30 segundos), garantizando integridad transaccional y anonimato.
+
+### 1.1. Desafíos Críticos (Non-Functional Requirements)
+
+  * **Problema de "The Thundering Herd":** Evitar el bloqueo de la base de datos ante 2,000 escrituras simultáneas.
+  * **Integridad:** Un usuario = Un voto por ronda. Imposibilidad matemática de duplicidad.
+  * **Atomicidad:** El voto se procesa completo o no se procesa.
+  * **Resiliencia:** Capacidad de operar con intermitencia de red (Modo Offline/Optimistic UI).
+
+-----
+
+## 2\. Arquitectura del Sistema
+
+Se implementará un patrón de diseño **Queue-Based Load Leveling** (Nivelación de carga basada en colas) para desacoplar la recepción del voto de su procesamiento.
+
+### 2.1. Diagrama de Flujo de Datos
+
+```mermaid
+[Votante (Mobile)] --> (HTTPS/REST) --> [API Gateway] --> [Redis Queue] --> [Worker Service] --> [PostgreSQL DB] --> [Realtime Service] --> [Admin Dashboard]
+```
+
+### 2.2. Componentes
+
+1.  **Frontend A (Votante - Mobile Web):** PWA optimizada. Implementa "Optimistic UI" para confirmar el voto visualmente antes de la confirmación del servidor.
+2.  **Frontend B (Command Center - Desktop):** Panel de control para la comisión electoral. Visualización de datos en tiempo real vía WebSockets.
+3.  **API Gateway:** Valida tokens y permisos. No escribe en DB, solo encola mensajes.
+4.  **Message Broker (Redis):** Actúa como buffer. Absorbe los 2,000 votos en milisegundos.
+5.  **Transaction Worker:** Proceso en background (escrito en Go/Node) que consume la cola secuencialmente y escribe en la DB.
+6.  **Base de Datos (Supabase/Postgres):** Fuente única de verdad con restricciones `UNIQUE` estrictas.
+
+-----
+
+## 3\. Lógica de Negocio Electoral (Business Rules)
+
+El sistema modela una **Máquina de Estados** para gestionar las rondas y el consenso.
+
+### 3.1. Flujo de Elección
+
+1.  **Padron Inicial:** 75 regiones presentan candidatos -\> Filtro -\> Lista oficial de \~150 pastores.
+2.  **Regla de Consenso (3/4):** Para ganar, un candidato debe obtener $\ge 75\%$ de los votos válidos emitidos.
+3.  **Segundas Vueltas (Rondas de Descarte):**
+      * Si nadie obtiene el 75%, se abre una nueva ronda.
+      * **Filtrado Dinámico:** La nueva ronda restringe opciones a los "Top 10", "Top 5" o "Top 3" según decisión de la mesa.
+4.  **Cargos:** El proceso se repite independientemente para Presidente, Vicepresidente, Secretario y Tesorero.
+
+### 3.2. Cálculo Matemático
+
+  * **Base de cálculo:** Votos Válidos (excluyendo abstenciones explícitas si las hay).
+  * **Redondeo:** No se aplica redondeo favorable. Se debe superar el número entero exacto del 75%.
+
+-----
+
+## 4\. Diseño de Datos (Schema)
+
+Base de datos Relacional (SQL) para garantizar ACID compliance.
+
+### 4.1. Tablas Principales
+
+**`elecciones`**
+
+  * `id`: UUID
+  * `nombre_cargo`: String (ej. "Presidente")
+  * `estado`: EN\_CURSO, FINALIZADA
+
+**`candidatos`**
+
+  * `id`: UUID
+  * `nombre`: String
+  * `foto_url`: String (CDN optimized)
+  * `distrito_origen`: String
+
+**`rondas`**
+
+  * `id`: UUID
+  * `eleccion_id`: FK
+  * `numero_ronda`: Integer (1, 2, 3...)
+  * `estado`: ABIERTA, CERRADA, PAUSADA
+  * `regla_filtro`: Enum (TODOS, TOP\_10, TOP\_5)
+
+**`candidatos_ronda` (Tabla Pivote)**
+
+  * Define qué candidatos participan en *esta* ronda específica (crucial para segundas vueltas).
+
+**`padron_electoral` (Usuarios)**
+
+  * `id`: UUID
+  * `token_hash`: String (Indexado)
+  * `dispositivo_fingerprint`: String (Para seguridad)
+  * `ha_ingresado`: Boolean
+
+**`votos` (Append-Only / Ledger)**
+
+  * `id`: UUID
+  * `ronda_id`: FK
+  * `candidato_id`: FK
+  * `usuario_id`: FK
+  * `hash_auditoria`: String (SHA-256 de usuario+candidato+salt)
+  * `timestamp`: DateTime
+  * **CONSTRAINT:** `UNIQUE (usuario_id, ronda_id)` -\> *Esta es la defensa final contra el doble voto.*
+
+-----
+
+## 5\. Stack Tecnológico
+
+  * **Infraestructura:** Docker Compose (Contenedores orquestados).
+  * **Backend:** Node.js (Fastify) o Go.
+  * **Base de Datos:** PostgreSQL (vía Supabase para aprovechar Auth & Realtime).
+  * **Cache/Queue:** Redis.
+  * **Frontend:** React + Vite + TailwindCSS.
+  * **Testing de Carga:** k6.
+
+-----
+
+## 6\. Seguridad y Control de Acceso (Identity & Security)
+
+### 6.1. Estrategia de Autenticación
+
+  * **Token de Acceso Único (QR):** Se generan 2,000 URLs únicas pre-firmadas.
+  * **Device Fingerprinting + Token Burning:**
+      * Al primer escaneo del QR, el sistema registra la huella del dispositivo (User Agent + IP).
+      * El token de URL se "quema" (invalida) y se intercambia por una Cookie de Sesión `HttpOnly` vinculada a ese dispositivo.
+      * *Resultado:* Si se comparte el QR después de usarlo, es inválido.
+
+### 6.2. Roles y Permisos (RBAC)
+
+| Rol | Permisos |
+| :--- | :--- |
+| **VOTANTE** | `votar` (solo en ronda abierta), `ver_status` |
+| **ADMIN** | `abrir_ronda`, `cerrar_ronda`, `ver_dashboard`, `configurar_segunda_vuelta` |
+| **MESA\_AYUDA** | `regenerar_token` (para QRs perdidos), `verificar_padron` |
+| **AUDITOR** | `leer_logs`, `verificar_hashes` (Solo lectura) |
+
+-----
+
+## 7\. Interfaces de Usuario (UX)
+
+### 7.1. Votante (Mobile)
+
+  * **Buscador Predictivo:** Input para filtrar rápidamente los 150 candidatos.
+  * **Feedback Inmediato:** Confirmación visual instantánea tras el voto.
+  * **Resiliencia Offline:** Si falla la red al votar, el Service Worker reintenta en background (Background Sync).
+
+### 7.2. Administrador (Dashboard)
+
+  * **Real-time Charts:** Barras que crecen en vivo vía WebSockets.
+  * **Línea de Meta:** Indicador visual claro del umbral del 75%.
+  * **Controles de Pánico:** Botón "Pausar Votación" y "Rollback Ronda" (para anular errores humanos).
+
+-----
+
+## 8\. Plan de Operaciones y Contingencia
+
+### 8.1. Manejo de Fallas (Disaster Recovery)
+
+  * **Caída de DB:** Point-in-Time Recovery (PITR) de Postgres.
+  * **Caída de Worker:** Redis persiste los votos en disco. Al reiniciar el Worker, retoma la cola sin perder datos.
+  * **Pérdida de QR:** Rol `MESA_AYUDA` puede revocar el token perdido y generar uno nuevo en el acto tras verificar DNI.
+  * **Falla Total:** Protocolo de "Urnas Físicas" (si la interrupción supera los 30 min).
+
+### 8.2. Estrategia de Testing (Pre-Evento)
+
+1.  **Load Testing (k6):** Simular 2,500 usuarios concurrentes golpeando el endpoint `POST /votar` en 10 segundos.
+      * *KPI:* Latencia \< 200ms, Error Rate 0%.
+2.  **Chaos Testing:** Apagar el contenedor del Worker durante la carga y verificar recuperación.
+3.  **Simulacro:** Prueba piloto con 50 usuarios reales una semana antes.
+
+-----
+
+**Fin del Documento Técnico**
